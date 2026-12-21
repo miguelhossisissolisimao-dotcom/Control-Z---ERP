@@ -1,0 +1,693 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Helper primitives
+    // -----------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'miguelhossisissolisimao@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function myUser() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (hasUserDoc() && myUser().role == 'admin' && myUser().status == 'activo');
+    }
+
+    function isActiveMember() {
+      return isBootstrappedAdmin() || (hasUserDoc() && myUser().status == 'activo');
+    }
+
+    function hasRoleIn(roles) {
+      return isAdmin() || (isActiveMember() && myUser().role in roles);
+    }
+
+    function canWriteCommercial() {
+      return hasRoleIn(['admin', 'direccao', 'comercial', 'financas']);
+    }
+
+    function canWriteOperations() {
+      return hasRoleIn(['admin', 'direccao', 'operacoes', 'comercial', 'colaborador']);
+    }
+
+    function canWriteFinance() {
+      return hasRoleIn(['admin', 'direccao', 'financas']);
+    }
+
+    function canWriteHR() {
+      return hasRoleIn(['admin', 'direccao', 'rh']);
+    }
+
+    function canWriteDocs() {
+      return hasRoleIn(['admin', 'direccao', 'comercial', 'financas', 'operacoes']);
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptNumber(data, field) {
+      return !(field in data) || (data[field] is number && data[field] >= -1000000000 && data[field] <= 10000000000);
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data) || (data[field] is bool);
+    }
+
+    function hasValidBaseMeta(data) {
+      return data.createdBy is string
+        && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.archived is bool;
+    }
+
+    function hasImmutableCreate(data) {
+      return data.createdBy == request.auth.uid
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function hasImmutableUpdate() {
+      return incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+    }
+
+    // -----------------------------------------------------------------------
+    // Validation blueprints
+    // -----------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'cargo', 'department', 'role', 'status', 'allowedModules', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 160
+        && isOptString(data, 'photoURL', 500)
+        && isOptString(data, 'cargo', 120)
+        && isOptString(data, 'department', 80)
+        && data.role in ['admin', 'direccao', 'financas', 'comercial', 'operacoes', 'rh', 'colaborador', 'visualizador']
+        && data.status in ['activo', 'pendente', 'inactivo']
+        && (!('allowedModules' in data) || (data.allowedModules is list && data.allowedModules.size() <= 22 && (data.allowedModules.size() == 0 || data.allowedModules[0] is string)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['companyName', 'brandName', 'currency', 'timezone', 'updatedAt'])
+        && data.keys().hasOnly([
+          'companyName', 'brandName', 'legalForm', 'nif', 'address', 'municipality', 'province', 'country',
+          'phone', 'email', 'currency', 'timezone', 'fiscalProvisionRate', 'variableCostRate',
+          'monthlyFixedCostTarget', 'breakEvenTarget', 'stableRevenueTarget',
+          'expenseLimitOneManager', 'expenseLimitTwoManagers', 'seededPlanV31', 'docCounters', 'updatedBy', 'updatedAt'
+        ])
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && data.brandName is string && data.brandName.size() >= 2 && data.brandName.size() <= 120
+        && isOptString(data, 'legalForm', 160)
+        && isOptString(data, 'nif', 40)
+        && isOptString(data, 'address', 240)
+        && isOptString(data, 'municipality', 80)
+        && isOptString(data, 'province', 80)
+        && isOptString(data, 'country', 80)
+        && isOptString(data, 'phone', 40)
+        && isOptString(data, 'email', 160)
+        && data.currency is string && data.currency.size() >= 2 && data.currency.size() <= 10
+        && data.timezone is string && data.timezone.size() >= 2 && data.timezone.size() <= 60
+        && isOptNumber(data, 'fiscalProvisionRate')
+        && isOptNumber(data, 'variableCostRate')
+        && isOptNumber(data, 'monthlyFixedCostTarget')
+        && isOptNumber(data, 'breakEvenTarget')
+        && isOptNumber(data, 'stableRevenueTarget')
+        && isOptNumber(data, 'expenseLimitOneManager')
+        && isOptNumber(data, 'expenseLimitTwoManagers')
+        && isOptBool(data, 'seededPlanV31')
+        && (!('docCounters' in data) || (data.docCounters is map && data.docCounters.size() <= 20))
+        && isOptString(data, 'updatedBy', 128)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['action', 'module', 'summary', 'severity', 'authorId', 'authorName', 'createdAt'])
+        && data.keys().hasOnly(['action', 'module', 'entityId', 'summary', 'severity', 'authorId', 'authorName', 'createdAt'])
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.module is string && data.module.size() >= 2 && data.module.size() <= 80
+        && isOptString(data, 'entityId', 128)
+        && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 500
+        && data.severity in ['info', 'aviso', 'critico']
+        && data.authorId == request.auth.uid
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
+        && data.createdAt == request.time;
+    }
+
+    function isValidOpportunity(data) {
+      return data.keys().hasAll(['title', 'clientName', 'stage', 'estimatedValue', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'title', 'clientName', 'contact', 'channel', 'serviceArea', 'estimatedValue', 'probability', 'stage', 'responsible', 'expectedDate', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 140
+        && isOptString(data, 'contact', 120)
+        && isOptString(data, 'channel', 60)
+        && isOptString(data, 'serviceArea', 80)
+        && data.estimatedValue is number && data.estimatedValue >= 0 && data.estimatedValue <= 10000000000
+        && isOptNumber(data, 'probability')
+        && data.stage in ['novo', 'qualificacao', 'proposta', 'negociacao', 'ganho', 'perdido']
+        && isOptString(data, 'responsible', 120)
+        && isOptString(data, 'expectedDate', 20)
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll(['name', 'type', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'segment', 'type', 'nif', 'phone', 'email', 'address', 'loyaltyTier', 'totalSpent', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && isOptString(data, 'segment', 80)
+        && data.type in ['B2C', 'B2B']
+        && isOptString(data, 'nif', 40)
+        && isOptString(data, 'phone', 40)
+        && isOptString(data, 'email', 160)
+        && isOptString(data, 'address', 240)
+        && (!('loyaltyTier' in data) || data.loyaltyTier in ['padrao', 'recorrente', 'avenca'])
+        && isOptNumber(data, 'totalSpent')
+        && data.status in ['activo', 'inactivo', 'prospecto']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidSupplier(data) {
+      return data.keys().hasAll(['name', 'category', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'category', 'nif', 'phone', 'email', 'location', 'quoteBase', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && isOptString(data, 'nif', 40)
+        && isOptString(data, 'phone', 40)
+        && isOptString(data, 'email', 160)
+        && isOptString(data, 'location', 160)
+        && (!('quoteBase' in data) || data.quoteBase in ['A', 'R', 'E'])
+        && data.status in ['activo', 'inactivo']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidService(data) {
+      return data.keys().hasAll(['name', 'category', 'unitPrice', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'category', 'description', 'targetClients', 'unitPrice', 'billingUnit', 'monthlyTargetVolume', 'slaText', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && isOptString(data, 'description', 600)
+        && isOptString(data, 'targetClients', 160)
+        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 1000000000
+        && isOptString(data, 'billingUnit', 40)
+        && isOptNumber(data, 'monthlyTargetVolume')
+        && isOptString(data, 'slaText', 120)
+        && data.status in ['activo', 'em_desenvolvimento', 'inactivo']
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidSale(data) {
+      return data.keys().hasAll(['date', 'clientName', 'serviceName', 'totalAmount', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'date', 'clientName', 'serviceName', 'serviceArea', 'quantity', 'unitPrice', 'discountPercent', 'totalAmount', 'depositAmount', 'remainingAmount', 'paymentMethod', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.date is string && data.date.size() <= 20
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 160
+        && data.serviceName is string && data.serviceName.size() >= 1 && data.serviceName.size() <= 160
+        && isOptString(data, 'serviceArea', 80)
+        && isOptNumber(data, 'quantity')
+        && isOptNumber(data, 'unitPrice')
+        && isOptNumber(data, 'discountPercent')
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 10000000000
+        && isOptNumber(data, 'depositAmount')
+        && isOptNumber(data, 'remainingAmount')
+        && isOptString(data, 'paymentMethod', 60)
+        && data.status in ['orcamento', 'reservado', 'em_execucao', 'pago', 'cancelado']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidPurchase(data) {
+      return data.keys().hasAll(['date', 'supplierName', 'description', 'totalAmount', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'date', 'supplierName', 'description', 'category', 'phase', 'quantity', 'unitPrice', 'totalAmount', 'approvalLevel', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.date is string && data.date.size() <= 20
+        && data.supplierName is string && data.supplierName.size() >= 2 && data.supplierName.size() <= 160
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 300
+        && isOptString(data, 'category', 80)
+        && (!('phase' in data) || data.phase in ['Operacional', 'Fase 1', 'Fase 2', 'Fase 3'])
+        && isOptNumber(data, 'quantity')
+        && isOptNumber(data, 'unitPrice')
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 10000000000
+        && isOptString(data, 'approvalLevel', 80)
+        && data.status in ['solicitado', 'aprovado', 'recebido', 'pago', 'cancelado']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidInventory(data) {
+      return data.keys().hasAll(['name', 'category', 'quantity', 'unitCost', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'category', 'phase', 'priceBase', 'quantity', 'minQuantity', 'unitCost', 'totalValue', 'responsible', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && (!('phase' in data) || data.phase in ['Fase 1', 'Fase 2', 'Comodato', 'Consumivel', 'Indumentaria'])
+        && (!('priceBase' in data) || data.priceBase in ['A', 'R', 'E'])
+        && data.quantity is number && data.quantity >= 0 && data.quantity <= 1000000
+        && isOptNumber(data, 'minQuantity')
+        && data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 1000000000
+        && isOptNumber(data, 'totalValue')
+        && isOptString(data, 'responsible', 120)
+        && data.status in ['disponivel', 'em_uso', 'planeado', 'manutencao', 'esgotado']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidAccount(data) {
+      return data.keys().hasAll(['name', 'type', 'initialBalance', 'currentBalance', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'type', 'institution', 'ibanOrNumber', 'initialBalance', 'currentBalance', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && data.type in ['caixa', 'banco', 'reserva']
+        && isOptString(data, 'institution', 120)
+        && isOptString(data, 'ibanOrNumber', 80)
+        && data.initialBalance is number && data.initialBalance >= -1000000000 && data.initialBalance <= 10000000000
+        && data.currentBalance is number && data.currentBalance >= -1000000000 && data.currentBalance <= 10000000000
+        && data.status in ['activa', 'inactiva']
+        && isOptString(data, 'notes', 600)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['date', 'type', 'category', 'description', 'amount', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'date', 'type', 'category', 'serviceArea', 'accountName', 'accountType', 'description', 'amount', 'paymentMethod', 'status', 'reference', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.date is string && data.date.size() <= 20
+        && data.type in ['receita', 'despesa', 'reinvestimento']
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && isOptString(data, 'serviceArea', 80)
+        && isOptString(data, 'accountName', 120)
+        && (!('accountType' in data) || data.accountType in ['caixa', 'banco', 'reserva'])
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 300
+        && data.amount is number && data.amount >= 0 && data.amount <= 10000000000
+        && isOptString(data, 'paymentMethod', 60)
+        && data.status in ['confirmado', 'pendente', 'anulado']
+        && isOptString(data, 'reference', 80)
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidPayable(data) {
+      return data.keys().hasAll(['dueDate', 'supplierName', 'amount', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'dueDate', 'supplierName', 'category', 'description', 'amount', 'paidAmount', 'status', 'approvalLevel', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.dueDate is string && data.dueDate.size() <= 20
+        && data.supplierName is string && data.supplierName.size() >= 2 && data.supplierName.size() <= 160
+        && isOptString(data, 'category', 80)
+        && isOptString(data, 'description', 300)
+        && data.amount is number && data.amount >= 0 && data.amount <= 10000000000
+        && isOptNumber(data, 'paidAmount')
+        && data.status in ['pendente', 'parcial', 'pago', 'atrasado', 'cancelado']
+        && isOptString(data, 'approvalLevel', 80)
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidReceivable(data) {
+      return data.keys().hasAll(['dueDate', 'clientName', 'amount', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'dueDate', 'clientName', 'category', 'description', 'amount', 'receivedAmount', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.dueDate is string && data.dueDate.size() <= 20
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 160
+        && isOptString(data, 'category', 80)
+        && isOptString(data, 'description', 300)
+        && data.amount is number && data.amount >= 0 && data.amount <= 10000000000
+        && isOptNumber(data, 'receivedAmount')
+        && data.status in ['pendente', 'parcial', 'recebido', 'atrasado', 'cancelado']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidShareholder(data) {
+      return data.keys().hasAll(['name', 'quotaType', 'totalQuota', 'monthlyInstallment', 'paidAmount', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'condition', 'quotaType', 'totalQuota', 'monthlyInstallment', 'paidInstallments', 'paidAmount', 'rolesSummary', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && isOptString(data, 'condition', 80)
+        && data.quotaType in ['Fundador', 'Normal', 'Reduzida']
+        && data.totalQuota is number && data.totalQuota >= 0 && data.totalQuota <= 1000000000
+        && data.monthlyInstallment is number && data.monthlyInstallment >= 0 && data.monthlyInstallment <= 100000000
+        && isOptNumber(data, 'paidInstallments')
+        && data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 1000000000
+        && isOptString(data, 'rolesSummary', 300)
+        && data.status in ['em_dia', 'parcial', 'pendente', 'integralizado']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidEmployee(data) {
+      return data.keys().hasAll(['name', 'roleTitle', 'department', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'roleTitle', 'department', 'contractType', 'phone', 'email', 'admissionDate', 'baseRemuneration', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && data.roleTitle is string && data.roleTitle.size() >= 1 && data.roleTitle.size() <= 160
+        && data.department is string && data.department.size() >= 1 && data.department.size() <= 80
+        && (!('contractType' in data) || data.contractType in ['Socio', 'Contrato', 'Prestacao'])
+        && isOptString(data, 'phone', 40)
+        && isOptString(data, 'email', 160)
+        && isOptString(data, 'admissionDate', 20)
+        && isOptNumber(data, 'baseRemuneration')
+        && data.status in ['activo', 'ausente', 'inactivo']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['date', 'employeeName', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['date', 'employeeName', 'department', 'checkIn', 'checkOut', 'hoursWorked', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.date is string && data.date.size() <= 20
+        && data.employeeName is string && data.employeeName.size() >= 2 && data.employeeName.size() <= 140
+        && isOptString(data, 'department', 80)
+        && isOptString(data, 'checkIn', 10)
+        && isOptString(data, 'checkOut', 10)
+        && isOptNumber(data, 'hoursWorked')
+        && data.status in ['presente', 'atraso', 'justificado', 'falta']
+        && isOptString(data, 'notes', 600)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidWorkOrder(data) {
+      return data.keys().hasAll(['clientName', 'serviceType', 'dueDate', 'priority', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'clientName', 'serviceType', 'description', 'assignedTo', 'dueDate', 'priority', 'estimatedValue', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 160
+        && data.serviceType is string && data.serviceType.size() >= 1 && data.serviceType.size() <= 120
+        && isOptString(data, 'description', 500)
+        && isOptString(data, 'assignedTo', 120)
+        && data.dueDate is string && data.dueDate.size() <= 20
+        && data.priority in ['baixa', 'media', 'alta', 'urgente']
+        && isOptNumber(data, 'estimatedValue')
+        && data.status in ['pendente', 'em_execucao', 'revisao', 'concluida', 'cancelada']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll(['recordType', 'title', 'dueDate', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'recordType', 'title', 'clientOrArea', 'responsible', 'dueDate', 'progress', 'budget', 'priority', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.recordType in ['projecto', 'tarefa']
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 180
+        && isOptString(data, 'clientOrArea', 140)
+        && isOptString(data, 'responsible', 120)
+        && data.dueDate is string && data.dueDate.size() <= 20
+        && isOptNumber(data, 'progress')
+        && isOptNumber(data, 'budget')
+        && (!('priority' in data) || data.priority in ['baixa', 'media', 'alta'])
+        && data.status in ['planeado', 'em_execucao', 'atrasado', 'concluido', 'arquivado']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidEvent(data) {
+      return data.keys().hasAll(['title', 'category', 'date', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'title', 'category', 'date', 'startTime', 'endTime', 'location', 'responsible', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && isOptString(data, 'code', 40)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.category in ['sessao', 'evento', 'reuniao', 'assembleia', 'entrega', 'formacao']
+        && data.date is string && data.date.size() <= 20
+        && isOptString(data, 'startTime', 10)
+        && isOptString(data, 'endTime', 10)
+        && isOptString(data, 'location', 160)
+        && isOptString(data, 'responsible', 120)
+        && data.status in ['agendado', 'confirmado', 'concluido', 'cancelado']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    function isValidDocument(data) {
+      return data.keys().hasAll(['code', 'docType', 'title', 'issueDate', 'totalAmount', 'status', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'docType', 'title', 'issueDate', 'counterpartyName', 'counterpartyContact', 'description', 'items', 'subtotal', 'discountAmount', 'totalAmount', 'paymentTerms', 'status', 'notes', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
+        && data.docType in ['orcamento', 'proposta_comercial', 'recibo_interno', 'ordem_servico', 'nota_pagamento', 'relatorio_financeiro', 'relatorio_projectos', 'ficha_cliente', 'ficha_fornecedor']
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 180
+        && data.issueDate is string && data.issueDate.size() <= 20
+        && isOptString(data, 'counterpartyName', 160)
+        && isOptString(data, 'counterpartyContact', 160)
+        && isOptString(data, 'description', 1200)
+        && (!('items' in data) || (data.items is list && data.items.size() <= 20 && (data.items.size() == 0 || data.items[0] is map)))
+        && isOptNumber(data, 'subtotal')
+        && isOptNumber(data, 'discountAmount')
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 10000000000
+        && isOptString(data, 'paymentTerms', 300)
+        && data.status in ['rascunho', 'emitido', 'aprovado', 'liquidado', 'arquivado']
+        && isOptString(data, 'notes', 1000)
+        && hasValidBaseMeta(data);
+    }
+
+    // -----------------------------------------------------------------------
+    // System & RBAC collections
+    // -----------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isSignedIn() && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && request.auth.uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedAdmin() && incoming().role == 'admin' && incoming().status == 'activo')
+          || (incoming().role == 'visualizador' && incoming().status == 'pendente')
+        );
+      allow update: if isValidId(userId) && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'cargo', 'department', 'role', 'status', 'allowedModules', 'photoURL', 'updatedAt']))
+          || (request.auth.uid == userId && incoming().role == existing().role && incoming().status == existing().status && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'cargo', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveMember();
+      allow list: if false;
+      allow create: if isValidId(settingId) && isAdmin() && isValidSettings(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && isValidSettings(incoming()) && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName', 'brandName', 'legalForm', 'nif', 'address', 'municipality', 'province', 'country',
+            'phone', 'email', 'currency', 'timezone', 'fiscalProvisionRate', 'variableCostRate',
+            'monthlyFixedCostTarget', 'breakEvenTarget', 'stableRevenueTarget',
+            'expenseLimitOneManager', 'expenseLimitTwoManagers', 'seededPlanV31', 'docCounters', 'updatedBy', 'updatedAt'
+          ]))
+          || (canWriteDocs() && incoming().diff(existing()).affectedKeys().hasOnly(['docCounters', 'updatedBy', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && hasRoleIn(['admin', 'direccao', 'financas']);
+      allow list: if hasRoleIn(['admin', 'direccao', 'financas']);
+      allow create: if isValidId(logId) && isActiveMember() && isValidAuditLog(incoming());
+      allow update, delete: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Operational ERP collections
+    // -----------------------------------------------------------------------
+    match /opportunities/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteCommercial() && isValidOpportunity(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidOpportunity(incoming()) && hasImmutableUpdate() && canWriteCommercial()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'title', 'clientName', 'contact', 'channel', 'serviceArea', 'estimatedValue', 'probability', 'stage', 'responsible', 'expectedDate', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /clients/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteCommercial() && isValidClient(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidClient(incoming()) && hasImmutableUpdate() && canWriteCommercial()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'segment', 'type', 'nif', 'phone', 'email', 'address', 'loyaltyTier', 'totalSpent', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /suppliers/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteCommercial() && isValidSupplier(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidSupplier(incoming()) && hasImmutableUpdate() && canWriteCommercial()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'category', 'nif', 'phone', 'email', 'location', 'quoteBase', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /services/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteCommercial() && isValidService(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidService(incoming()) && hasImmutableUpdate() && canWriteCommercial()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'category', 'description', 'targetClients', 'unitPrice', 'billingUnit', 'monthlyTargetVolume', 'slaText', 'status', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /sales/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteCommercial() && isValidSale(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidSale(incoming()) && hasImmutableUpdate() && canWriteCommercial()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'date', 'clientName', 'serviceName', 'serviceArea', 'quantity', 'unitPrice', 'discountPercent', 'totalAmount', 'depositAmount', 'remainingAmount', 'paymentMethod', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /purchases/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && (canWriteFinance() || canWriteOperations()) && isValidPurchase(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidPurchase(incoming()) && hasImmutableUpdate() && (canWriteFinance() || canWriteOperations())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'date', 'supplierName', 'description', 'category', 'phase', 'quantity', 'unitPrice', 'totalAmount', 'approvalLevel', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /inventory/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && (canWriteOperations() || canWriteFinance()) && isValidInventory(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidInventory(incoming()) && hasImmutableUpdate() && (canWriteOperations() || canWriteFinance())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'category', 'phase', 'priceBase', 'quantity', 'minQuantity', 'unitCost', 'totalValue', 'responsible', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /accounts/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteFinance() && isValidAccount(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidAccount(incoming()) && hasImmutableUpdate() && canWriteFinance()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'type', 'institution', 'ibanOrNumber', 'initialBalance', 'currentBalance', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /transactions/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteFinance() && isValidTransaction(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidTransaction(incoming()) && hasImmutableUpdate() && canWriteFinance()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'date', 'type', 'category', 'serviceArea', 'accountName', 'accountType', 'description', 'amount', 'paymentMethod', 'status', 'reference', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /payables/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteFinance() && isValidPayable(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidPayable(incoming()) && hasImmutableUpdate() && canWriteFinance()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'dueDate', 'supplierName', 'category', 'description', 'amount', 'paidAmount', 'status', 'approvalLevel', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /receivables/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteFinance() && isValidReceivable(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidReceivable(incoming()) && hasImmutableUpdate() && canWriteFinance()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'dueDate', 'clientName', 'category', 'description', 'amount', 'receivedAmount', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /shareholders/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteFinance() && isValidShareholder(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidShareholder(incoming()) && hasImmutableUpdate() && canWriteFinance()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'condition', 'quotaType', 'totalQuota', 'monthlyInstallment', 'paidInstallments', 'paidAmount', 'rolesSummary', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /employees/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteHR() && isValidEmployee(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidEmployee(incoming()) && hasImmutableUpdate() && canWriteHR()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'roleTitle', 'department', 'contractType', 'phone', 'email', 'admissionDate', 'baseRemuneration', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /attendance/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && (canWriteHR() || canWriteOperations()) && isValidAttendance(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidAttendance(incoming()) && hasImmutableUpdate() && (canWriteHR() || canWriteOperations())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'employeeName', 'department', 'checkIn', 'checkOut', 'hoursWorked', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /workOrders/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteOperations() && isValidWorkOrder(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidWorkOrder(incoming()) && hasImmutableUpdate() && canWriteOperations()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'clientName', 'serviceType', 'description', 'assignedTo', 'dueDate', 'priority', 'estimatedValue', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /projects/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteOperations() && isValidProject(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidProject(incoming()) && hasImmutableUpdate() && canWriteOperations()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'recordType', 'title', 'clientOrArea', 'responsible', 'dueDate', 'progress', 'budget', 'priority', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /events/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteOperations() && isValidEvent(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidEvent(incoming()) && hasImmutableUpdate() && canWriteOperations()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'title', 'category', 'date', 'startTime', 'endTime', 'location', 'responsible', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    match /documents/{id} {
+      allow get: if isValidId(id) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(id) && canWriteDocs() && isValidDocument(incoming()) && hasImmutableCreate(incoming());
+      allow update: if isValidId(id) && isValidDocument(incoming()) && hasImmutableUpdate() && canWriteDocs()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'docType', 'title', 'issueDate', 'counterpartyName', 'counterpartyContact', 'description', 'items', 'subtotal', 'discountAmount', 'totalAmount', 'paymentTerms', 'status', 'notes', 'archived', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+  }
+}
